@@ -13,6 +13,12 @@ function startCli(args) {
     else if (msg.result !== undefined) console.log(JSON.stringify(msg.result, null, 2))
     else if (msg.method) console.log(`[${msg.method}]`, JSON.stringify(msg.params, null, 2))
     if (pendingId !== null && msg.id === pendingId) { conn.end(); process.exit(0) }
+  }, {
+    onError: err => {
+      console.error('Protocol error:', err.message)
+      conn.destroy()
+      process.exit(1)
+    }
   }))
 
   conn.on('error', err => {
