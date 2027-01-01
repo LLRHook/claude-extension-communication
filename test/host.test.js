@@ -4,6 +4,8 @@ const net = require('node:net')
 const os = require('node:os')
 const path = require('node:path')
 const fs = require('node:fs')
+const { once } = require('node:events')
+const { spawn } = require('node:child_process')
 const { PassThrough, Writable, Duplex } = require('node:stream')
 
 const { encodeNative, createMessageReader, rpc, rpcResult } = require('../src/protocol')
@@ -268,7 +270,7 @@ describe('createHostBridge', () => {
     assert.ok(peak <= allBytes.length, `Expected peak <= ${allBytes.length}, got ${peak}`)
   })
 
-  it('disconnects a stalled client at its queue limit without delaying the others', async () => {
+  it('pauses input for a stalled client over its limit, then disconnects it and loses nothing for the others', async () => {
     const input = new PassThrough()
     const output = new PassThrough()
     const fastClient = new PassThrough()
@@ -276,40 +278,106 @@ describe('createHostBridge', () => {
     fastClient.on('data', createMessageReader(msg => fastReceived.push(msg)))
 
     // Never calls its write callback, like a terminal suspended with Ctrl-Z
-    let peak = 0
-    const stalledClient = new Duplex({ writableHighWaterMark: 128, read() {}, write() {} })
-    const origWrite = stalledClient.write.bind(stalledClient)
-    stalledClient.write = (...args) => {
-      const ok = origWrite(...args)
-      peak = Math.max(peak, stalledClient.writableLength)
-      return ok
-    }
-
+    const stalledClient = new Duplex({ read() {}, write() {} })
     const clientErrors = []
     const bridge = createHostBridge({
       input,
       output,
       autoShutdownOnInputEnd: false,
       maxClientQueueBytes: 1000,
+      clientStallMs: 300,
       onClientError: (err, client) => clientErrors.push([err.code, client])
     })
     bridge.attachClient(stalledClient)
     bridge.attachClient(fastClient)
 
-    const msgs = Array.from({ length: 20 }, (_, i) => rpcResult(i + 1, 'P'.repeat(100)))
+    const msgs = Array.from({ length: 200 }, (_, i) => rpcResult(i + 1, 'P'.repeat(100)))
     input.write(Buffer.concat(msgs.slice(0, 3).map(encodeNative)))
     await waitUntil(() => fastReceived.length === 3, 2000, 'frames while the other client is stalled')
-    assert.strictEqual(bridge.clientCount, 2, 'A client within its limit stays connected')
+    assert.strictEqual(bridge.isInputBackpressured, false)
 
-    input.write(Buffer.concat(msgs.slice(3).map(encodeNative)))
+    const started = Date.now()
+    for (const msg of msgs.slice(3)) input.write(encodeNative(msg))
+    await waitUntil(() => bridge.isInputBackpressured, 2000, 'input pause')
+    assert.strictEqual(bridge.clientCount, 2, 'A full queue alone must not disconnect a client')
+    assert.ok(fastReceived.length < 12, 'Frames past the limit must wait outside the queue')
+
     await waitUntil(() => fastReceived.length === msgs.length, 2000, 'all frames for the healthy client')
+    assert.ok(Date.now() - started < 1000, 'The others must not wait much longer than the grace period')
     assert.deepStrictEqual(fastReceived, msgs)
-    assert.deepStrictEqual(clientErrors, [['ERR_BRIDGE_CLIENT_QUEUE_FULL', stalledClient]])
+    assert.deepStrictEqual(clientErrors, [['ERR_BRIDGE_CLIENT_STALLED', stalledClient]])
     assert.ok(stalledClient.destroyed)
-    assert.ok(peak <= 1000, `Queue grew to ${peak} bytes`)
+    assert.strictEqual(bridge.isInputBackpressured, false)
     assert.strictEqual(bridge.clientCount, 1)
 
     bridge.shutdown()
+  })
+
+  it('keeps a slow client that is still reading, even through one frame longer than the grace period', async () => {
+    const input = new PassThrough()
+    const received = []
+    const decode = createMessageReader(msg => received.push(msg))
+    const slow = new Duplex({
+      read() {},
+      write(chunk, _enc, cb) {
+        decode(chunk)
+        setTimeout(cb, 40)
+      }
+    })
+    const errors = []
+    const bridge = createHostBridge({
+      input, output: new PassThrough(), autoShutdownOnInputEnd: false,
+      maxClientQueueBytes: 1000, clientStallMs: 250, onClientError: err => errors.push(err.code)
+    })
+    bridge.attachClient(slow)
+    const msgs = [1, 2].map(id => rpcResult(id, 'S'.repeat(1024 * 1024)))
+    const started = Date.now()
+    for (const msg of msgs) input.write(encodeNative(msg))
+    await waitUntil(() => received.length === 2, 10000, 'both large frames')
+    assert.ok(Date.now() - started > 1000, 'The client must be slower than the grace period')
+    assert.deepStrictEqual(received, msgs)
+    assert.deepStrictEqual(errors, [])
+    assert.strictEqual(bridge.clientCount, 1)
+    bridge.shutdown()
+  })
+
+  it('resumes input when a full client disconnects by itself', async () => {
+    const input = new PassThrough()
+    const healthy = new PassThrough()
+    const ids = []
+    healthy.on('data', createMessageReader(msg => ids.push(msg.id)))
+    const full = new Duplex({ read() {}, write() {} })
+    const bridge = createHostBridge({
+      input, output: new PassThrough(), autoShutdownOnInputEnd: false, maxClientQueueBytes: 100
+    })
+    bridge.attachClient(full)
+    bridge.attachClient(healthy)
+    for (let id = 1; id <= 10; id++) input.write(encodeNative(rpcResult(id, 'x'.repeat(100))))
+    await waitUntil(() => bridge.isInputBackpressured, 2000, 'input pause')
+    full.destroy()
+    await waitUntil(() => ids.length === 10, 2000, 'remaining frames')
+    assert.strictEqual(bridge.isInputBackpressured, false)
+    bridge.shutdown()
+  })
+
+  it('hands queued frames to the client when the bridge is stopped', async () => {
+    const input = new PassThrough()
+    const received = []
+    const decode = createMessageReader(msg => received.push(msg.id))
+    const client = new Duplex({
+      read() {},
+      write(chunk, _enc, cb) {
+        decode(chunk)
+        setTimeout(cb, 5)
+      }
+    })
+    const bridge = createHostBridge({ input, output: new PassThrough(), autoShutdownOnInputEnd: false })
+    bridge.attachClient(client)
+    for (let id = 1; id <= 5; id++) input.write(encodeNative(rpcResult(id, 'x'.repeat(100_000))))
+    await waitUntil(() => received.length === 1, 2000, 'first frame')
+    bridge.shutdown()
+    await once(client, 'finish')
+    assert.deepStrictEqual(received, [1, 2, 3, 4, 5])
   })
 
   it('sends one frame above the queue limit to a client that has caught up', async () => {
@@ -328,7 +396,12 @@ describe('createHostBridge', () => {
     bridge.shutdown()
   })
 
-  it('rejects an invalid queue limit', () => {
+  it('rejects an invalid queue limit or grace period', () => {
+    for (const clientStallMs of [0, -1, 1.5, 2 ** 31, '10']) {
+      assert.throws(() => createHostBridge({
+        input: new PassThrough(), output: new PassThrough(), clientStallMs
+      }), /clientStallMs/)
+    }
     for (const maxClientQueueBytes of [0, -1, 1.5, Infinity, '10']) {
       assert.throws(() => createHostBridge({
         input: new PassThrough(), output: new PassThrough(), maxClientQueueBytes
@@ -480,7 +553,7 @@ describe('startHost IPC integration', () => {
     const output = new PassThrough()
     const dropped = []
     const host = startHost({
-      sockPath, input, output, registerSignals: false, maxClientQueueBytes: 2_000_000,
+      sockPath, input, output, registerSignals: false, maxClientQueueBytes: 2_000_000, clientStallMs: 500,
       onClientError: err => dropped.push(err.code)
     })
     await new Promise(resolve => host.server.on('listening', resolve))
@@ -500,7 +573,7 @@ describe('startHost IPC integration', () => {
         await waitUntil(() => ids.length === id, 5000, 'message ' + id)
       }
       assert.deepStrictEqual(ids, Array.from({ length: 20 }, (_, i) => i + 1))
-      assert.deepStrictEqual(dropped, ['ERR_BRIDGE_CLIENT_QUEUE_FULL'])
+      assert.deepStrictEqual(dropped, ['ERR_BRIDGE_CLIENT_STALLED'])
       assert.strictEqual(host.bridge.clientCount, 1)
     } finally {
       suspended.destroy()
@@ -508,5 +581,80 @@ describe('startHost IPC integration', () => {
       host.shutdown()
       cleanupSocket(sockPath)
     }
+  })
+})
+
+// Windows uses one fixed pipe per user, which a running bridge may own.
+describe('blade.js host and command line', { skip: process.platform === 'win32' }, () => {
+  const blade = path.join(__dirname, '..', 'blade.js')
+  const MiB = 1024 * 1024
+
+  async function start(t) {
+    // The socket path has to stay short, so do not nest this deeper.
+    const dir = fs.mkdtempSync(path.join(fs.realpathSync('/tmp'), 'blade-'))
+    const env = { ...process.env, TMPDIR: dir }
+    const children = []
+    t.after(() => {
+      for (const child of children) child.kill('SIGKILL')
+      fs.rmSync(dir, { recursive: true, force: true })
+    })
+    const run = (...args) => {
+      const child = spawn(process.execPath, [blade, ...args], { env })
+      children.push(child)
+      return child
+    }
+    const host = run('chrome-extension://test/')
+    await waitUntil(() => fs.readdirSync(dir).length > 0, 5000, 'host socket')
+    const client = async () => {
+      const child = run()
+      const state = { child, ids: [], errors: '', exitCode: null }
+      let text = ''
+      child.stdout.setEncoding('latin1').on('data', chunk => {
+        text += chunk
+        if (!chunk.includes('\n')) return
+        for (const [, id] of text.matchAll(/"id": (\d+),/g)) state.ids.push(Number(id))
+        text = text.slice(text.lastIndexOf('\n') + 1)
+      })
+      child.stderr.on('data', chunk => { state.errors += chunk })
+      child.on('exit', code => { state.exitCode = code })
+      // It prints a message only once the host has accepted it.
+      const probe = setInterval(() => host.stdin.write(encodeNative({ method: 'ready', params: { id: 0, ready: true } })), 50)
+      try {
+        await waitUntil(() => state.ids.includes(0), 5000, 'client connection')
+      } finally {
+        clearInterval(probe)
+      }
+      return state
+    }
+    return { host, client }
+  }
+
+  const burst = count => Array.from({ length: count }, (_, i) =>
+    encodeNative({ method: 'data', params: { id: i + 1, text: 'x'.repeat(MiB) } }))
+  const expected = Array.from({ length: 100 }, (_, i) => i + 1)
+  const delivered = state => state.ids.filter(id => id > 0)
+
+  it('delivers a burst of 100 messages of 1 MiB to a healthy client', { timeout: 30000 }, async t => {
+    const { host, client } = await start(t)
+    const healthy = await client()
+    for (const frame of burst(100)) host.stdin.write(frame)
+    await waitUntil(() => healthy.ids.at(-1) === 100 || healthy.exitCode !== null, 20000, 'the burst')
+    assert.deepStrictEqual(delivered(healthy), expected)
+    assert.strictEqual(healthy.exitCode, null, healthy.errors)
+  })
+
+  it('disconnects a suspended client and delivers the whole burst to the other', { timeout: 40000 }, async t => {
+    const { host, client } = await start(t)
+    const suspended = await client()
+    const healthy = await client()
+    suspended.child.kill('SIGSTOP')
+    for (const frame of burst(100)) host.stdin.write(frame)
+    await waitUntil(() => healthy.ids.at(-1) === 100 || healthy.exitCode !== null, 20000, 'the burst')
+    assert.deepStrictEqual(delivered(healthy), expected)
+    assert.strictEqual(healthy.exitCode, null, healthy.errors)
+    suspended.child.kill('SIGCONT')
+    await waitUntil(() => suspended.exitCode !== null, 10000, 'the suspended client to exit')
+    assert.strictEqual(suspended.exitCode, 1)
+    assert.match(suspended.errors, /Disconnected from host\./)
   })
 })

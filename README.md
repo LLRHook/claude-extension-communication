@@ -173,11 +173,18 @@ reader now groups tiny fragments once 64 chunks are waiting.
 ## Clients that stop reading
 
 Every message from Chrome goes to all connected clients. Each has its own queue
-in the host, so a terminal suspended with Ctrl-Z does not delay the others. A
-client with more than 64 MiB waiting is disconnected and prints
-`Disconnected from host.` when it resumes. Run the command again to reconnect.
-Set `maxClientQueueBytes` on `startHost` or `createHostBridge` to change the
-limit. `onClientError` receives `ERR_BRIDGE_CLIENT_QUEUE_FULL`.
+in the host, so a terminal suspended with Ctrl-Z does not delay the others while
+its queue has room. When a client has more than 64 MiB waiting, the host stops
+reading from Chrome until that client catches up. A client that is still reading
+loses nothing, however slow it is.
+
+If a client over the limit reads nothing for 5 seconds, the host disconnects it
+and continues with the others. It prints `Disconnected from host.` when it
+resumes. Run the command again to reconnect.
+
+Set `maxClientQueueBytes` and `clientStallMs` on `startHost` or
+`createHostBridge` to change the limits. A queue can pass its limit by one
+message. `onClientError` receives `ERR_BRIDGE_CLIENT_STALLED`.
 
 ## Finishing a stream
 
