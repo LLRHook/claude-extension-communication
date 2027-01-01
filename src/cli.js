@@ -37,6 +37,12 @@ function startCli(args) {
     process.exit(1)
   })
 
+  // The host closes a client that stops reading, and all clients on shutdown.
+  conn.on('close', () => {
+    console.error('Disconnected from host.')
+    process.exit(1)
+  })
+
   conn.on('connect', () => {
     if (args.length > 0) {
       oneShot(conn, args)

@@ -1,6 +1,6 @@
 const net = require('net')
 const fs = require('fs')
-const { createFrameReader, ipcSocketPath } = require('./protocol')
+const { createFrameReader, ipcSocketPath, DEFAULT_MAX_MESSAGE_BYTES } = require('./protocol')
 
 function createHostBridge(options = {}) {
   const input = options.input || process.stdin
@@ -16,10 +16,15 @@ function createHostBridge(options = {}) {
     throw new RangeError('drainTimeoutMs must be a positive 32-bit timer interval')
   }
 
+  // Bytes one client may leave unread before it is disconnected. A suspended
+  // terminal must never hold up Chrome or the other clients.
+  const maxClientQueueBytes = options.maxClientQueueBytes ?? DEFAULT_MAX_MESSAGE_BYTES
+  if (!Number.isSafeInteger(maxClientQueueBytes) || maxClientQueueBytes <= 0) {
+    throw new RangeError('maxClientQueueBytes must be a positive integer')
+  }
+
   // Active client records keyed by client stream (ordered for fair round-robin drain)
   const clients = new Map()
-  // Clients whose writable side returned false on broadcast and haven't drained yet
-  const backpressuredClients = new Set()
 
   let outputPaused = false
   let waitingForOutputDrain = false
@@ -36,12 +41,10 @@ function createHostBridge(options = {}) {
 
   function maybeFinishInputEnd() {
     if (closed || !finishing() || outputPaused || pendingOutput || pendingBroadcasts) return
-    if (backpressuredClients.size === 0 && !inputReader.isPaused()) {
-      for (const rec of clients.values()) {
-        if (rec.reader.isPaused() && rec.reader.bufferedBytes > 0) return
-      }
-      shutdown()
+    for (const rec of clients.values()) {
+      if (rec.reader.isPaused() && rec.reader.bufferedBytes > 0) return
     }
+    shutdown()
   }
 
   function drainClientsRoundRobin() {
@@ -127,23 +130,6 @@ function createHostBridge(options = {}) {
     }
   }
 
-  function releaseClientBackpressure(rec) {
-    if (!backpressuredClients.has(rec)) return
-    backpressuredClients.delete(rec)
-    rec.stream.removeListener('drain', rec.onClientDrain)
-
-    if (backpressuredClients.size === 0 && !closed) {
-      inputReader.resume()
-      if (backpressuredClients.size === 0 && !closed) {
-        if (inputEnded) {
-          maybeFinishInputEnd()
-        } else {
-          input.resume()
-        }
-      }
-    }
-  }
-
   function finalizeClientRemoval(rec) {
     if (!clients.has(rec.stream)) return
     clients.delete(rec.stream)
@@ -153,31 +139,32 @@ function createHostBridge(options = {}) {
     rec.stream.removeListener('end', rec.onEnd)
     rec.stream.removeListener('close', rec.onClose)
     rec.stream.removeListener('error', rec.onError)
-    releaseClientBackpressure(rec)
     maybeFinishInputEnd()
+  }
+
+  function dropClient(rec, err) {
+    if (onClientError) onClientError(err, rec.stream)
+    rec.closed = true
+    rec.reader.reset()
+    finalizeClientRemoval(rec)
+    if (!rec.stream.destroyed) rec.stream.destroy()
   }
 
   const inputReader = createFrameReader(frame => {
     if (closed) return
-    let needsBackpressure = false
-
     for (const rec of clients.values()) {
       if (rec.closed || rec.stream.destroyed || !rec.stream.writable) continue
+      // One frame of any allowed size may go to a client that has caught up.
+      const queued = rec.stream.writableLength
+      if (queued > 0 && queued + frame.length > maxClientQueueBytes) {
+        const err = new Error('Client stopped reading and was disconnected')
+        err.code = 'ERR_BRIDGE_CLIENT_QUEUE_FULL'
+        dropClient(rec, err)
+        continue
+      }
       rec.pending++
       pendingBroadcasts++
-      const ok = rec.stream.write(frame, rec.onWritten)
-      if (!ok && !rec.closed && !rec.stream.destroyed) {
-        needsBackpressure = true
-        if (!backpressuredClients.has(rec)) {
-          backpressuredClients.add(rec)
-          rec.stream.once('drain', rec.onClientDrain)
-        }
-      }
-    }
-
-    if (needsBackpressure || backpressuredClients.size > 0) {
-      inputReader.pause()
-      input.pause()
+      rec.stream.write(frame, rec.onWritten)
     }
   }, {
     includeHeader: true,
@@ -254,11 +241,9 @@ function createHostBridge(options = {}) {
       onClose: null,
       onError: null,
       pending: 0,
-      onWritten: null,
-      onClientDrain: null
+      onWritten: null
     }
 
-    rec.onClientDrain = () => releaseClientBackpressure(rec)
     rec.onWritten = error => {
       rec.pending--
       if (closed || !clients.has(client)) {
@@ -282,13 +267,7 @@ function createHostBridge(options = {}) {
     }, {
       includeHeader: true,
       maxMessageBytes,
-      onError: err => {
-        if (onClientError) onClientError(err, client)
-        rec.closed = true
-        rec.reader.reset()
-        finalizeClientRemoval(rec)
-        if (!client.destroyed) client.destroy()
-      }
+      onError: err => dropClient(rec, err)
     })
 
     rec.onData = chunk => {
@@ -305,7 +284,6 @@ function createHostBridge(options = {}) {
 
     rec.onClose = () => {
       rec.closed = true
-      releaseClientBackpressure(rec)
       // If frames already received from this client are waiting for output drain,
       // keep rec in clients until onOutputDrain flushes them.
       if (!rec.reader.isPaused() || rec.reader.bufferedBytes === 0) {
@@ -355,8 +333,6 @@ function createHostBridge(options = {}) {
         rec.stream.end()
       }
     }
-    backpressuredClients.clear()
-
     if (onShutdown) onShutdown()
   }
 
@@ -368,9 +344,6 @@ function createHostBridge(options = {}) {
     },
     get isOutputBackpressured() {
       return outputPaused
-    },
-    get isInputBackpressured() {
-      return backpressuredClients.size > 0
     }
   }
 }
@@ -410,6 +383,7 @@ function startHost(options = {}) {
     input,
     output,
     maxMessageBytes: options.maxMessageBytes,
+    maxClientQueueBytes: options.maxClientQueueBytes,
     drainTimeoutMs: options.drainTimeoutMs,
     onError: options.onError,
     onClientError: options.onClientError,

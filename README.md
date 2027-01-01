@@ -7,7 +7,7 @@
 
 ## What It Does
 
-Blade Bridge lets you control Chrome from your terminal. It connects a CLI to a Chrome extension through Chrome's Native Messaging protocol -- no network ports, no HTTP servers, no dependencies. The entire bridge is ~330 lines of JavaScript.
+Blade Bridge lets you control Chrome from your terminal. It connects a CLI to a Chrome extension through Chrome's Native Messaging protocol -- no network ports, no HTTP servers, no dependencies.
 
 ## Architecture
 
@@ -169,6 +169,15 @@ partially received frame before the last byte arrives. It compares the change in
 live heap plus array buffer bytes with the input already allocated, then times
 seven runs after warmup. Runtime and allocator behavior vary by machine. The
 reader now groups tiny fragments once 64 chunks are waiting.
+
+## Clients that stop reading
+
+Every message from Chrome goes to all connected clients. Each has its own queue
+in the host, so a terminal suspended with Ctrl-Z does not delay the others. A
+client with more than 64 MiB waiting is disconnected and prints
+`Disconnected from host.` when it resumes. Run the command again to reconnect.
+Set `maxClientQueueBytes` on `startHost` or `createHostBridge` to change the
+limit. `onClientError` receives `ERR_BRIDGE_CLIENT_QUEUE_FULL`.
 
 ## Finishing a stream
 
