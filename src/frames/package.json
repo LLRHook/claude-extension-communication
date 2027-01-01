@@ -1,0 +1,23 @@
+{
+  "name": "@llrhook/frame-lines",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Offline little-endian JSON frames and JSON Lines for Node.js",
+  "license": "MIT",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./lines": "./lines.js"
+  },
+  "bin": {
+    "frame-lines": "./cli.js"
+  },
+  "files": [
+    "index.js",
+    "cli.js",
+    "lines.js"
+  ],
+  "engines": {
+    "node": ">=18"
+  }
+}

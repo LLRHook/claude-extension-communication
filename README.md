@@ -133,6 +133,18 @@ The extension's service worker connects to the host via `chrome.runtime.connectN
 
 ## Try the frame codec offline
 
+[Frame Lines](src/frames/README.md) is a separate local package. Its file converter
+keeps large integers and decimal spellings intact. Try it with the two sample records
+in its README. Running the converter and packing this directory need no setup.
+
+```sh
+node src/frames/cli.js encode sample.jsonl saved.frames
+node src/frames/cli.js decode saved.frames restored.jsonl
+```
+
+Use new paths for both outputs. These commands never register a messaging host.
+The original module below re-exports the same low-level functions.
+
 From the repository root with Node.js 18+, use the codec directly. Each frame starts with a four-byte unsigned little-endian count of the UTF-8 JSON **bytes**, excluding the header. Keep one reader per byte stream.
 
 ```js
@@ -150,6 +162,13 @@ Run `node bench/codec.js` to compare equal-size ASCII and multibyte frames acros
 Timings include decoding, re-encoding, byte checks and asynchronous writes. The peaks show
 unconsumed reader bytes after each chunk and queued writer bytes after each write.
 Both commands work without installation. Compare timings on the same Node version and machine.
+
+For a fragmented 2 MiB record, run `node --expose-gc bench/fragments.js 3 2097152`.
+Replace 3 with 4096 to see a conventional read size. The experiment measures a
+partially received frame before the last byte arrives. It compares the change in
+live heap plus array buffer bytes with the input already allocated, then times
+seven runs after warmup. Runtime and allocator behavior vary by machine. The
+reader now groups tiny fragments once 64 chunks are waiting.
 
 ## Platform Support
 
