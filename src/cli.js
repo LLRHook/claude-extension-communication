@@ -13,6 +13,12 @@ function startCli(args) {
     else if (msg.result !== undefined) console.log(JSON.stringify(msg.result, null, 2))
     else if (msg.method) console.log(`[${msg.method}]`, JSON.stringify(msg.params, null, 2))
     if (pendingId !== null && msg.id === pendingId) { conn.end(); process.exit(0) }
+  }, {
+    onError: err => {
+      console.error('Protocol error:', err.message)
+      conn.destroy()
+      process.exit(1)
+    }
   }))
 
   conn.on('error', err => {
@@ -28,6 +34,12 @@ function startCli(args) {
     } else {
       console.error('Connection error:', err.message)
     }
+    process.exit(1)
+  })
+
+  // The host closes a client that stops reading, and all clients on shutdown.
+  conn.on('close', () => {
+    console.error('Disconnected from host.')
     process.exit(1)
   })
 

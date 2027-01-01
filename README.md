@@ -7,7 +7,7 @@
 
 ## What It Does
 
-Blade Bridge lets you control Chrome from your terminal. It connects a CLI to a Chrome extension through Chrome's Native Messaging protocol -- no network ports, no HTTP servers, no dependencies. The entire bridge is ~330 lines of JavaScript.
+Blade Bridge lets you control Chrome from your terminal. It connects a CLI to a Chrome extension through Chrome's Native Messaging protocol -- no network ports, no HTTP servers, no dependencies.
 
 ## Architecture
 
@@ -130,6 +130,81 @@ The `blade.js` entry point serves as a **dual-mode binary**:
 - **CLI mode** -- When run from the terminal, it connects to the IPC socket and sends JSON-RPC 2.0 messages. In one-shot mode, it sends a single request and exits after receiving the response. In interactive mode, it opens a REPL.
 
 The extension's service worker connects to the host via `chrome.runtime.connectNative` and dispatches incoming RPC calls to the `handlers` map, returning results or errors over the same channel. It auto-reconnects with exponential backoff if the host disconnects.
+
+## Try the frame codec offline
+
+[Frame Lines](src/frames/README.md) is a separate local package. Its file converter
+keeps large integers and decimal spellings intact. Try it with the two sample records
+in its README. Running the converter and packing this directory need no setup.
+
+```sh
+node src/frames/cli.js encode sample.jsonl saved.frames
+node src/frames/cli.js decode saved.frames restored.jsonl
+```
+
+Use new paths for both outputs. These commands never register a messaging host.
+The original module below re-exports the same low-level functions.
+
+From the repository root with Node.js 18+, use the codec directly. Each frame starts with a four-byte unsigned little-endian count of the UTF-8 JSON **bytes**, excluding the header. Keep one reader per byte stream.
+
+```js
+const { encodeNative, createMessageReader } = require('./src/protocol')
+
+const read = createMessageReader(value => console.log(value))
+const bytes = Buffer.concat([encodeNative('雪'), encodeNative('sun')])
+read(bytes.subarray(0, 6)) // split inside the UTF-8 character
+read(bytes.subarray(6))    // prints 雪 and then sun
+if (read.bufferedBytes) throw new Error('Incomplete frame at end of input')
+```
+
+Run `node --test test/codec.test.js` for wire compatibility and backpressure checks.
+Run `node bench/codec.js` to compare equal-size ASCII and multibyte frames across chunk sizes.
+Timings include decoding, re-encoding, byte checks and asynchronous writes. The peaks show
+unconsumed reader bytes after each chunk and queued writer bytes after each write.
+Both commands work without installation. Compare timings on the same Node version and machine.
+
+For a fragmented 2 MiB record, run `node --expose-gc bench/fragments.js 3 2097152`.
+Replace 3 with 4096 to see a conventional read size. The experiment measures a
+partially received frame before the last byte arrives. It compares the change in
+live heap plus array buffer bytes with the input already allocated, then times
+seven runs after warmup. Runtime and allocator behavior vary by machine. The
+reader now groups tiny fragments once 64 chunks are waiting.
+
+## Clients that stop reading
+
+Every message from Chrome goes to all connected clients. Each has its own queue
+in the host, so a terminal suspended with Ctrl-Z does not delay the others while
+its queue has room. When a client has more than 64 MiB waiting, the host stops
+reading from Chrome until that client catches up. A client that is still reading
+loses nothing, however slow it is.
+
+If a client over the limit reads nothing for 5 seconds, the host disconnects it
+and continues with the others. It prints `Disconnected from host.` when it
+resumes. Run the command again to reconnect.
+
+Set `maxClientQueueBytes` and `clientStallMs` on `startHost` or
+`createHostBridge` to change the limits. A queue can pass its limit by one
+message. `onClientError` receives `ERR_BRIDGE_CLIENT_STALLED`.
+
+## Finishing a stream
+
+When the input stream ends, the bridge pauses client reads and stops accepting
+new clients. It finishes complete frames already received by the parser, then
+waits for writes in both directions before calling `onShutdown`. This includes
+small writes that never crossed the stream’s high water mark.
+
+The cutoff is the data already delivered to the bridge. Bytes still waiting in
+a peer or an unread stream buffer are outside this guarantee. A write callback
+confirms local completion and cannot confirm that a peer processed a message.
+
+The default deadline for the whole drain is 10 seconds. Set `drainTimeoutMs` to
+a positive integer to change it. On timeout, `onError` receives
+`ERR_BRIDGE_DRAIN_TIMEOUT` and the bridge stops. It leaves the caller’s output
+stream open. Explicit `shutdown()` still stops immediately. With
+`autoShutdownOnInputEnd: false` the caller decides when to stop.
+
+Run `node --test test/drain.test.js` to exercise the shutdown paths in memory.
+These tests need no extension or local messaging host.
 
 ## Platform Support
 
