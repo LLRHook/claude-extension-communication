@@ -170,6 +170,26 @@ live heap plus array buffer bytes with the input already allocated, then times
 seven runs after warmup. Runtime and allocator behavior vary by machine. The
 reader now groups tiny fragments once 64 chunks are waiting.
 
+## Finishing a stream
+
+When the input stream ends, the bridge pauses client reads and stops accepting
+new clients. It finishes complete frames already received by the parser, then
+waits for writes in both directions before calling `onShutdown`. This includes
+small writes that never crossed the stream’s high water mark.
+
+The cutoff is the data already delivered to the bridge. Bytes still waiting in
+a peer or an unread stream buffer are outside this guarantee. A write callback
+confirms local completion and cannot confirm that a peer processed a message.
+
+The default deadline for the whole drain is 10 seconds. Set `drainTimeoutMs` to
+a positive integer to change it. On timeout, `onError` receives
+`ERR_BRIDGE_DRAIN_TIMEOUT` and the bridge stops. It leaves the caller’s output
+stream open. Explicit `shutdown()` still stops immediately. With
+`autoShutdownOnInputEnd: false` the caller decides when to stop.
+
+Run `node --test test/drain.test.js` to exercise the shutdown paths in memory.
+These tests need no extension or local messaging host.
+
 ## Platform Support
 
 | Platform | Native Messaging Manifest Location |

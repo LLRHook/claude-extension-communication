@@ -11,6 +11,11 @@ function createHostBridge(options = {}) {
   const onShutdown = typeof options.onShutdown === 'function' ? options.onShutdown : null
   const autoShutdownOnInputEnd = options.autoShutdownOnInputEnd !== false
 
+  const drainTimeoutMs = options.drainTimeoutMs ?? 10_000
+  if (!Number.isInteger(drainTimeoutMs) || drainTimeoutMs <= 0 || drainTimeoutMs > 0x7fffffff) {
+    throw new RangeError('drainTimeoutMs must be a positive 32-bit timer interval')
+  }
+
   // Active client records keyed by client stream (ordered for fair round-robin drain)
   const clients = new Map()
   // Clients whose writable side returned false on broadcast and haven't drained yet
@@ -20,10 +25,21 @@ function createHostBridge(options = {}) {
   let waitingForOutputDrain = false
   let inputEnded = false
   let closed = false
+  let pendingOutput = 0
+  let releaseLateOutput
+  let pendingBroadcasts = 0
+  let drainTimer
+
+  function finishing() {
+    return autoShutdownOnInputEnd && inputEnded
+  }
 
   function maybeFinishInputEnd() {
-    if (closed || !autoShutdownOnInputEnd || !inputEnded) return
+    if (closed || !finishing() || outputPaused || pendingOutput || pendingBroadcasts) return
     if (backpressuredClients.size === 0 && !inputReader.isPaused()) {
+      for (const rec of clients.values()) {
+        if (rec.reader.isPaused() && rec.reader.bufferedBytes > 0) return
+      }
       shutdown()
     }
   }
@@ -49,7 +65,7 @@ function createHostBridge(options = {}) {
         continue
       }
 
-      if (!rec.ended) {
+      if (!rec.ended && !finishing()) {
         const hasPendingStreamBytes = !hadReaderBytes && rec.stream.readableLength > 0
         rec.stream.resume()
         if (outputPaused || closed) return
@@ -68,6 +84,33 @@ function createHostBridge(options = {}) {
     if (closed) return
     outputPaused = false
     drainClientsRoundRobin()
+    maybeFinishInputEnd()
+  }
+
+  // A forced stop cannot cancel an in-flight write on someone else's
+  // stream. Keep a small listener until its last callback or close event.
+  function guardLateWrite(stream) {
+    function release() {
+      stream.removeListener('error', release)
+      stream.removeListener('close', release)
+    }
+    stream.once('error', release)
+    stream.once('close', release)
+    return release
+  }
+
+  function onOutputWritten(error) {
+    pendingOutput--
+    if (closed) {
+      if (pendingOutput === 0 && releaseLateOutput) {
+        if (error) setImmediate(releaseLateOutput)
+        else releaseLateOutput()
+      }
+      return
+    }
+    // On failure Node reports the write callback before the error event.
+    if (error) return
+    maybeFinishInputEnd()
   }
 
   function pauseAllClientsForOutput() {
@@ -104,11 +147,14 @@ function createHostBridge(options = {}) {
   function finalizeClientRemoval(rec) {
     if (!clients.has(rec.stream)) return
     clients.delete(rec.stream)
+    pendingBroadcasts -= rec.pending
+    if (rec.pending && !rec.stream.closed) rec.releaseLate = guardLateWrite(rec.stream)
     rec.stream.removeListener('data', rec.onData)
     rec.stream.removeListener('end', rec.onEnd)
     rec.stream.removeListener('close', rec.onClose)
     rec.stream.removeListener('error', rec.onError)
     releaseClientBackpressure(rec)
+    maybeFinishInputEnd()
   }
 
   const inputReader = createFrameReader(frame => {
@@ -117,7 +163,9 @@ function createHostBridge(options = {}) {
 
     for (const rec of clients.values()) {
       if (rec.closed || rec.stream.destroyed || !rec.stream.writable) continue
-      const ok = rec.stream.write(frame)
+      rec.pending++
+      pendingBroadcasts++
+      const ok = rec.stream.write(frame, rec.onWritten)
       if (!ok && !rec.closed && !rec.stream.destroyed) {
         needsBackpressure = true
         if (!backpressuredClients.has(rec)) {
@@ -145,8 +193,20 @@ function createHostBridge(options = {}) {
   }
 
   function onInputEnd() {
+    if (closed || inputEnded) return
     inputEnded = true
+    if (!autoShutdownOnInputEnd) return
+    // Freeze ingress. Readers may still own complete frames from a single
+    // coalesced data event. Drain those frames without resuming the sources.
+    for (const rec of clients.values()) rec.stream.pause()
     maybeFinishInputEnd()
+    if (!closed) {
+      drainTimer = setTimeout(() => {
+        const error = new Error('Timed out draining accepted frames after input ended')
+        error.code = 'ERR_BRIDGE_DRAIN_TIMEOUT'
+        onOutputError(error)
+      }, drainTimeoutMs)
+    }
   }
 
   function onInputError(err) {
@@ -155,17 +215,31 @@ function createHostBridge(options = {}) {
   }
 
   function onOutputError(err) {
-    if (onError) onError(err)
-    shutdown()
+    if (closed) return
+    try {
+      if (onError) onError(err)
+    } finally {
+      shutdown()
+    }
+  }
+
+  function onOutputClose() {
+    if (closed) return
+    if (pendingOutput || outputPaused) {
+      onOutputError(new Error('Output closed before accepted frames were written'))
+    } else {
+      shutdown()
+    }
   }
 
   input.on('data', onInputData)
   input.on('end', onInputEnd)
   input.on('error', onInputError)
   output.on('error', onOutputError)
+  output.on('close', onOutputClose)
 
   function attachClient(client) {
-    if (closed) {
+    if (closed || finishing()) {
       client.destroy()
       return
     }
@@ -179,14 +253,29 @@ function createHostBridge(options = {}) {
       onEnd: null,
       onClose: null,
       onError: null,
+      pending: 0,
+      onWritten: null,
       onClientDrain: null
     }
 
     rec.onClientDrain = () => releaseClientBackpressure(rec)
+    rec.onWritten = error => {
+      rec.pending--
+      if (closed || !clients.has(client)) {
+        if (rec.pending === 0 && rec.releaseLate) {
+          if (error) setImmediate(rec.releaseLate)
+          else rec.releaseLate()
+        }
+        return
+      }
+      pendingBroadcasts--
+      if (!error) maybeFinishInputEnd()
+    }
 
     rec.reader = createFrameReader(frame => {
       if (closed || output.destroyed || !output.writable) return
-      const ok = output.write(frame)
+      pendingOutput++
+      const ok = output.write(frame, onOutputWritten)
       if (!ok) {
         pauseAllClientsForOutput()
       }
@@ -203,7 +292,7 @@ function createHostBridge(options = {}) {
     })
 
     rec.onData = chunk => {
-      if (closed) return
+      if (closed || finishing()) return
       rec.reader(chunk)
     }
 
@@ -247,12 +336,15 @@ function createHostBridge(options = {}) {
   function shutdown() {
     if (closed) return
     closed = true
+    clearTimeout(drainTimer)
 
     input.removeListener('data', onInputData)
     input.removeListener('end', onInputEnd)
     input.removeListener('error', onInputError)
     output.removeListener('drain', onOutputDrain)
+    output.removeListener('close', onOutputClose)
     output.removeListener('error', onOutputError)
+    if (pendingOutput && !output.closed) releaseLateOutput = guardLateWrite(output)
     waitingForOutputDrain = false
     outputPaused = false
 
@@ -318,6 +410,7 @@ function startHost(options = {}) {
     input,
     output,
     maxMessageBytes: options.maxMessageBytes,
+    drainTimeoutMs: options.drainTimeoutMs,
     onError: options.onError,
     onClientError: options.onClientError,
     autoShutdownOnInputEnd: options.autoShutdownOnInputEnd,
