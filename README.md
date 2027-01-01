@@ -131,6 +131,26 @@ The `blade.js` entry point serves as a **dual-mode binary**:
 
 The extension's service worker connects to the host via `chrome.runtime.connectNative` and dispatches incoming RPC calls to the `handlers` map, returning results or errors over the same channel. It auto-reconnects with exponential backoff if the host disconnects.
 
+## Try the frame codec offline
+
+From the repository root with Node.js 18+, use the codec directly. Each frame starts with a four-byte unsigned little-endian count of the UTF-8 JSON **bytes**, excluding the header. Keep one reader per byte stream.
+
+```js
+const { encodeNative, createMessageReader } = require('./src/protocol')
+
+const read = createMessageReader(value => console.log(value))
+const bytes = Buffer.concat([encodeNative('雪'), encodeNative('sun')])
+read(bytes.subarray(0, 6)) // split inside the UTF-8 character
+read(bytes.subarray(6))    // prints 雪 and then sun
+if (read.bufferedBytes) throw new Error('Incomplete frame at end of input')
+```
+
+Run `node --test test/codec.test.js` for wire compatibility and backpressure checks.
+Run `node bench/codec.js` to compare equal-size ASCII and multibyte frames across chunk sizes.
+Timings include decoding, re-encoding, byte checks and asynchronous writes. The peaks show
+unconsumed reader bytes after each chunk and queued writer bytes after each write.
+Both commands work without installation. Compare timings on the same Node version and machine.
+
 ## Platform Support
 
 | Platform | Native Messaging Manifest Location |
