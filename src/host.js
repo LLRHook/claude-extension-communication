@@ -213,8 +213,14 @@ function createHostBridge(options = {}) {
     rec.queuedBytes -= length
     rec.idleTicks = 0
     writeQueued(rec)
+    endIfSent(rec)
     updateInputFlow()
     maybeFinishInputEnd()
+  }
+
+  // The client has stopped sending. Close our side once its queue is sent.
+  function endIfSent(rec) {
+    if (rec.endsWithPeer && rec.ended && rec.queuedBytes === 0 && rec.stream.writable) rec.stream.end()
   }
 
   function updateInputFlow() {
@@ -265,6 +271,7 @@ function createHostBridge(options = {}) {
     if (closed) return
     for (const rec of clients.values()) {
       if (rec.closed || rec.stream.destroyed || !rec.stream.writable) continue
+      if (rec.endsWithPeer && rec.ended) continue
       if (rec.queuedBytes === 0) rec.idleTicks = 0
       rec.queue.push(frame)
       rec.queuedBytes += frame.length
@@ -344,6 +351,7 @@ function createHostBridge(options = {}) {
       reader: null,
       ended: false,
       closed: false,
+      endsWithPeer: client.allowHalfOpen === false,
       onData: null,
       onEnd: null,
       onClose: null,
@@ -378,7 +386,9 @@ function createHostBridge(options = {}) {
       rec.ended = true
       if (!rec.reader.isPaused() && (rec.closed || !client.writable)) {
         finalizeClientRemoval(rec)
+        return
       }
+      endIfSent(rec)
     }
 
     rec.onClose = () => {
@@ -398,6 +408,9 @@ function createHostBridge(options = {}) {
       rec.reader.reset()
       finalizeClientRemoval(rec)
     }
+
+    // Node would close our side at once and cut off frames still in the queue.
+    if (rec.endsWithPeer) client.allowHalfOpen = true
 
     clients.set(client, rec)
 

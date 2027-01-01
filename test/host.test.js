@@ -547,6 +547,30 @@ describe('startHost IPC integration', () => {
     }
   })
 
+  it('sends the whole queue to a socket that has stopped sending, then closes it', { timeout: 10000 }, async () => {
+    const sockPath = tempSocket()
+    const input = new PassThrough()
+    const host = startHost({ sockPath, input, output: new PassThrough(), registerSignals: false })
+    await new Promise(resolve => host.server.on('listening', resolve))
+    // Half-open, so only the host decides when this side ends.
+    const client = net.connect({ path: sockPath, allowHalfOpen: true })
+    const ids = []
+    try {
+      await waitUntil(() => host.bridge.clientCount === 1, 2000, 'client')
+      for (let id = 1; id <= 5; id++) input.write(encodeNative(rpcResult(id, 'x'.repeat(1024 * 1024))))
+      client.end()
+      await new Promise(resolve => setTimeout(resolve, 100))
+      client.on('data', createMessageReader(msg => ids.push(msg.id)))
+      await once(client, 'end')
+      assert.deepStrictEqual(ids, [1, 2, 3, 4, 5])
+      await waitUntil(() => host.bridge.clientCount === 0, 2000, 'client removal')
+    } finally {
+      client.destroy()
+      host.shutdown()
+      cleanupSocket(sockPath)
+    }
+  })
+
   it('keeps serving a healthy socket while another one is suspended', { timeout: 10000 }, async () => {
     const sockPath = tempSocket()
     const input = new PassThrough()
